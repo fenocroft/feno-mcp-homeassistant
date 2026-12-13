@@ -186,7 +186,8 @@ async fn rest(State(mock): State<Mock>, request: Request) -> Response {
     match (parts.method, path) {
         (Method::GET, "/ha/api/services") => axum::Json(json!([
             {"domain":"cover","services":{"open_cover":{}}},
-            {"domain":"light","services":{"turn_on":{"response":{"optional":true}}}},
+            {"domain":"light","services":{"turn_on":{"response":{"optional":true}},"turn_off":{}}},
+            {"domain":"weather","services":{"get_forecasts":{"response":{"optional":false}}}},
             {"domain":"homeassistant","services":{"stop":{}}}
         ]))
         .into_response(),
@@ -228,6 +229,23 @@ async fn rest(State(mock): State<Mock>, request: Request) -> Response {
             axum::Json(json!({
                 "changed_states":[{"entity_id":"light.office","attributes":{"private":"omit"}}],
                 "service_response":{"sample":42}
+            }))
+            .into_response()
+        }
+        (Method::POST, "/ha/api/services/light/turn_off") => {
+            assert!(query.is_empty());
+            assert_eq!(payload, json!({"entity_id":["light.office"]}));
+            axum::Json(json!([{"entity_id":"light.office","state":"off"}])).into_response()
+        }
+        (Method::POST, "/ha/api/services/weather/get_forecasts") => {
+            assert_eq!(query, "return_response=");
+            assert_eq!(
+                payload,
+                json!({"entity_id":["weather.office"],"type":"daily"})
+            );
+            axum::Json(json!({
+                "changed_states":[],
+                "service_response":{"weather.office":{"forecast":[{"condition":"sunny"}]}}
             }))
             .into_response()
         }
@@ -476,6 +494,77 @@ async fn glob_only_hold_restarts_when_the_state_changes() {
 }
 
 #[tokio::test]
+async fn stream_resume_preserves_an_unreported_reconnect_gap() -> anyhow::Result<()> {
+    let mock = Fixture::start().await;
+    let mut mcp = spawn_tools_events(mock.plugin(None, None));
+    timeout(Duration::from_secs(8), async {
+        mcp.initialize().await?;
+        let args = json!({"entity_glob":"binary_sensor.*"});
+        mcp.send(&request(
+            1,
+            "events/stream",
+            json!({"name":"state.matched","arguments":args}),
+        ))
+        .await?;
+        let first = mcp.recv().await?.unwrap()["result"]["subscriptionId"].clone();
+        let active = mcp.recv().await?.unwrap();
+        assert_eq!(active["params"]["subscriptionId"], first);
+        let original = active["params"]["cursor"].clone();
+
+        mock.mock.events.send(Frame::Disconnect).ok().unwrap();
+        while mock.mock.connections.load(Ordering::SeqCst) < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        // Bootstrapping a poll also waits for the renewed subscription ack.
+        mcp.send(&request(
+            2,
+            "events/poll",
+            json!({"name":"state.matched","arguments":args}),
+        ))
+        .await?;
+        let poll = mcp.recv().await?.unwrap();
+        assert_eq!(
+            poll["id"], 2,
+            "a push cursor must not advance across an unreported gap"
+        );
+        assert_ne!(poll["result"]["cursor"], original);
+
+        mcp.send(&request(
+            3,
+            "events/stream",
+            json!({
+                "name":"state.matched","arguments":args,"cursor":original,
+            }),
+        ))
+        .await?;
+        let resumed = mcp.recv().await?.unwrap()["result"]["subscriptionId"].clone();
+        assert!(resumed.is_string() && first.is_string() && resumed != first);
+        let active = mcp.recv().await?.unwrap();
+        assert_eq!(active["params"]["subscriptionId"], resumed);
+        assert_eq!(active["params"]["cursor"], original);
+        assert!(
+            timeout(Duration::from_millis(100), mcp.recv())
+                .await
+                .is_err()
+        );
+
+        mock.state("off", "on");
+        let mut subscriptions = Vec::new();
+        while subscriptions.len() < 2 {
+            let frame = mcp.recv().await?.unwrap();
+            if frame["method"] == "notifications/events/event" {
+                assert_eq!(frame["params"]["truncated"], true);
+                assert_eq!(frame["params"]["occurrence"]["data"]["to_state"], "on");
+                subscriptions.push(frame["params"]["subscriptionId"].clone());
+            }
+        }
+        assert!(subscriptions.contains(&first) && subscriptions.contains(&resumed));
+        mcp.shutdown().await
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn event_reconnect_cancels_holds_and_replays_filtered_events() {
     let mock = Fixture::start().await;
     let plugin = mock.plugin(None, None);
@@ -572,6 +661,109 @@ async fn event_reconnect_cancels_holds_and_replays_filtered_events() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn automation_failures_use_ha_logger_and_message_without_entity_id() {
+    let mock = Fixture::start().await;
+    let plugin = mock.plugin(None, None);
+    let args = json!({});
+    let initial = plugin
+        .poll_events("automation.failed", &args, None, None, 10)
+        .await
+        .unwrap();
+    for data in [
+        json!({"name":"homeassistant.components.light","level":"ERROR","message":["Unrelated to automation.ignore_me"]}),
+        json!({"name":"homeassistant.components.automation.kitchen_leak","level":"ERROR",
+               "source":["helpers/script.py",2070],
+               "message":["Kitchen leak: Error executing script. Unexpected error for call_service at pos 1: failed"],
+               "exception":"HomeAssistantError: failed","count":1}),
+        json!({"name":"homeassistant.components.automation","level":"ERROR",
+               "source":["components/automation/entity.py",544],
+               "message":["Unexpected error while checking conditions of automation automation.side_door"],
+               "exception":"TemplateError: failed","count":1}),
+        json!({"name":"homeassistant.components.script.notify_owner","level":"CRITICAL",
+               "message":["Notify owner: Error executing script. Invalid data for call_service"],"count":1}),
+    ] {
+        mock.event("system_log_event", data);
+    }
+    let page = timeout(Duration::from_secs(3), async {
+        loop {
+            let page = plugin
+                .poll_events(
+                    "automation.failed",
+                    &args,
+                    initial.cursor.as_deref(),
+                    None,
+                    10,
+                )
+                .await
+                .unwrap();
+            if page.events.len() >= 3 {
+                break page;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let entities: Vec<_> = page
+        .events
+        .iter()
+        .map(|event| event.data["entity_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        entities,
+        [
+            "automation.kitchen_leak",
+            "automation.side_door",
+            "script.notify_owner"
+        ]
+    );
+    assert_eq!(page.events[1].data["exception"], "TemplateError: failed");
+}
+
+#[tokio::test]
+async fn calls_no_response_and_required_response_services_once() -> anyhow::Result<()> {
+    let mock = Fixture::start().await;
+    let plugin = mock.plugin(Some("light,weather"), None);
+    let no_response = plugin
+        .call(
+            "call_service",
+            json!({
+                "domain":"light","service":"turn_off","target_entities":["light.office"]
+            }),
+        )
+        .await?;
+    assert_eq!(no_response["changed_entities"], json!(["light.office"]));
+    assert!(no_response["response"].is_null());
+    let required = plugin
+        .call(
+            "call_service",
+            json!({
+                "domain":"weather","service":"get_forecasts","target_entities":["weather.office"],
+                "service_data":{"type":"daily"}
+            }),
+        )
+        .await?;
+    assert_eq!(
+        required["response"]["weather.office"]["forecast"][0]["condition"],
+        "sunny"
+    );
+    let calls = mock.mock.http.lock().unwrap();
+    let posts: Vec<_> = calls
+        .iter()
+        .filter(|(method, _, _)| method == Method::POST)
+        .map(|(_, path, _)| path.as_str())
+        .collect();
+    assert_eq!(
+        posts,
+        [
+            "/ha/api/services/light/turn_off",
+            "/ha/api/services/weather/get_forecasts?return_response="
+        ]
+    );
+    Ok(())
 }
 
 #[tokio::test]

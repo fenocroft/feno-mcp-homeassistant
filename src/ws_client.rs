@@ -2,7 +2,10 @@ use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, pem::PemObject},
+};
 use serde_json::{Value, json};
 use tokio::{
     net::TcpStream,
@@ -76,7 +79,7 @@ impl WsClient {
 fn tls_connector(config: &Config) -> Result<Connector> {
     let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(pem) = &config.ca {
-        let certificates: Vec<_> = rustls_pemfile::certs(&mut pem.as_slice())
+        let certificates: Vec<_> = CertificateDer::pem_slice_iter(pem)
             .collect::<std::result::Result<_, _>>()
             .context("invalid HA_CA_CERT_PATH")?;
         ensure!(

@@ -560,7 +560,9 @@ impl Subscription<'_> {
         };
         let cutoff = max_age_ms.map(|age| now_ms().saturating_sub(age));
         for entry in session.ring.iter().filter(|entry| entry.seq > previous) {
-            if page.events.len() == limit {
+            // Stop before a gap after delivered events. Its truncation belongs
+            // to the following page, not to occurrences before the gap.
+            if page.events.len() == limit || (entry.data.is_none() && !page.events.is_empty()) {
                 page.has_more = true;
                 break;
             }
@@ -601,20 +603,37 @@ fn failure_data(config: &Config, event: &Value) -> Option<Value> {
     if severity(level)? < 2 {
         return None;
     }
-    let message = event["message"]
-        .as_str()
-        .or_else(|| event["message"].as_array()?.last()?.as_str())
-        .unwrap_or_default();
-    let context = [
-        event["entity_id"].as_str(),
-        event["name"].as_str(),
-        Some(message),
-    ];
-    let entity = context
-        .into_iter()
-        .flatten()
-        .find_map(|value| ENTITY.find(value).map(|found| found.as_str()))?;
-    entity_domain(entity).ok()?;
+    let logger = event["name"].as_str().unwrap_or_default();
+    let messages = || {
+        event["message"].as_str().into_iter().chain(
+            event["message"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .rev()
+                .filter_map(Value::as_str),
+        )
+    };
+    let is_entity = |entity: &&str| matches!(entity_domain(entity), Ok("automation" | "script"));
+    let entity = event["entity_id"].as_str().filter(is_entity).or_else(|| {
+        logger
+            .strip_prefix("homeassistant.components.")
+            .filter(is_entity)
+    });
+    let (entity, message) = if let Some(entity) = entity {
+        (entity, messages().next().unwrap_or_default())
+    } else {
+        // A shared HA logger does not encode the entity in its name.
+        match logger {
+            "homeassistant.components.automation"
+            | "homeassistant.components.script"
+            | "homeassistant.helpers.script" => messages().find_map(|message| {
+                let entity = ENTITY.find(message)?.as_str();
+                is_entity(&entity).then_some((entity, message))
+            })?,
+            _ => return None,
+        }
+    };
     Some(json!({
         "entity_id": entity, "level":level.to_ascii_uppercase(),
         "message":prefix(&config.clean(message),512),
@@ -662,7 +681,7 @@ impl Sep3415EventSource for HomeAssistant {
             ),
             descriptor(
                 Kind::Failure,
-                "Automation or script execution errors.",
+                "Automation or script errors; requires Home Assistant system_log.fire_event.",
                 json!({"entity_glob":{"type":"string"}}),
                 &[],
             ),
@@ -720,7 +739,12 @@ impl Sep3415EventSource for HomeAssistant {
                 if let Some(next) = page.cursor
                     && next != cursor
                 {
-                    sink.active(&next).await?;
+                    // Retain the last advertised cursor until a client has
+                    // received the gap flag with an occurrence. Resuming
+                    // before then must replay the gap.
+                    if !truncated {
+                        sink.active(&next).await?;
+                    }
                     cursor = next;
                 }
                 if !page.has_more {

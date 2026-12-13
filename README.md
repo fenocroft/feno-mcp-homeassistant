@@ -74,7 +74,16 @@ The firewall controls direct MCP service targets. A configured automation, scene
 | Event | Filters and source |
 | --- | --- |
 | `state.matched` | Required `entity_glob`, optional `to_state`, exclusive `above`/`below` numeric thresholds, and `for_seconds` (max 86,400). A positive hold starts on a newly observed match, survives updates that still match, and is cancelled if the state stops matching or the socket disconnects. With no state or threshold filter, the new state itself must stay unchanged. Holds do not backfill at bootstrap or reconnect. |
-| `automation.failed` | Optional `entity_glob`; matches error or critical `system_log_event` entries attributable to an `automation.*` or `script.*` entity. Set `system_log: {fire_event: true}` in Home Assistant; failures without an identifiable entity are omitted. |
+| `automation.failed` | Optional `entity_glob`; matches error or critical `system_log_event` entries attributable to an `automation.*` or `script.*` entity. Requires `system_log.fire_event: true`; failures without an identifiable entity are omitted. |
 | `repairs.issue_created` | Optional `severity_min`: `warning`, `error`, or `critical`. Uses `repairs_issue_registry_updated` create events and looks up severity with `repairs/list_issues` when needed. Issues whose severity is unavailable only reach subscriptions without the minimum filter. |
 
-The WebSocket reconnects with backoff. Home Assistant does not replay missed bus events; a reconnect or buffer overflow is surfaced as a truncated poll page or on the next pushed occurrence. Replay retains up to 256 entries per filter, with up to 64 filter registrations. Inactive filters can be reclaimed after 30 minutes; signed cursors are scoped to the event/filter and expire at process restart. REST payloads and WebSocket messages are each capped at 8 MiB. Tests use only local synthetic REST and WebSocket endpoints.
+Home Assistant disables system log events by default. Enable them in `configuration.yaml` and restart Home Assistant before subscribing to `automation.failed`:
+
+```yaml
+system_log:
+  fire_event: true
+```
+
+A successful WebSocket subscription does not verify this setting. When it is enabled, the plugin can identify an entity from its Home Assistant logger (for example, `homeassistant.components.automation.kitchen_leak`) or from an explicit `automation.*`/`script.*` ID in a message from a shared automation or script logger.
+
+The WebSocket reconnects with backoff. Home Assistant does not replay missed bus events; a reconnect or buffer overflow is surfaced as a truncated poll page or on the next pushed occurrence. A push stream keeps advertising its pre-gap cursor until that occurrence is delivered, so a client reconnecting in the meantime can still observe the gap. Replay retains up to 256 entries per filter, with up to 64 filter registrations. Inactive filters can be reclaimed after 30 minutes; signed cursors are scoped to the event/filter and expire at process restart. REST payloads and WebSocket messages are each capped at 8 MiB. Tests use only local synthetic REST and WebSocket endpoints.
