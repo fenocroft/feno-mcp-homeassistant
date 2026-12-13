@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: 3
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: fenocroft/.github
+          ref: main
+          path: .release-ci
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Test and lint
+        run: |
+          cargo fmt --check
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Check dependencies
+        run: |
+          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          python3 .release-ci/scripts/release.py rmcp "$RUNNER_TEMP/metadata.json"
+          cp .release-ci/deny.toml deny.toml
+          cargo deny --locked check advisories bans
+      - name: Verify static binary and release schema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools binutils
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+          binary=target/x86_64-unknown-linux-musl/release/feno-mcp-homeassistant
+          python3 .release-ci/scripts/release.py static "$binary"
+          "$binary" --tools-json > "$RUNNER_TEMP/tools.json"
+          python3 .release-ci/scripts/release.py measure "$RUNNER_TEMP/tools.json" homeassistant
+          python3 .release-ci/scripts/release.py server-json server.json "$RUNNER_TEMP/server.json" homeassistant v0.1.0
