@@ -226,6 +226,9 @@ impl Session {
             self.holds.remove(entity);
             return false;
         }
+        if old == new {
+            return false;
+        }
         let clean_state =
             |state: Option<&str>| state.map(|state| prefix(&config.clean(state), 255).to_owned());
         let data = || {
@@ -237,16 +240,12 @@ impl Session {
         };
         let delay = args.for_seconds.unwrap_or(0);
         if delay == 0 {
-            if new != old {
-                self.append(at, Some(data()));
-                return true;
-            }
-        } else if let Some(hold) = self.holds.get_mut(entity) {
-            if new != old {
-                hold.data["to_state"] = json!(clean_state(new));
-            }
-        } else if new != old && !args.matches(old) {
-            if self.holds.len() == MAX_PENDING {
+            self.append(at, Some(data()));
+            return true;
+        }
+        let stable_state = args.to_state.is_none() && args.above.is_none() && args.below.is_none();
+        if stable_state || !args.matches(old) {
+            if self.holds.len() == MAX_PENDING && !self.holds.contains_key(entity) {
                 self.append(at, None);
                 return true;
             }
@@ -257,6 +256,8 @@ impl Session {
                     data: data(),
                 },
             );
+        } else if let Some(hold) = self.holds.get_mut(entity) {
+            hold.data["to_state"] = json!(clean_state(new));
         }
         false
     }

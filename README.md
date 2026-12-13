@@ -73,7 +73,7 @@ The firewall controls direct MCP service targets. A configured automation, scene
 
 | Event | Filters and source |
 | --- | --- |
-| `state.matched` | Required `entity_glob`, optional `to_state`, exclusive `above`/`below` numeric thresholds, and `for_seconds` (max 86,400). A positive hold starts on a newly observed match, survives updates that still match, and is cancelled if the state stops matching or the socket disconnects. It does not backfill holds for entities already matching at bootstrap or reconnect. |
+| `state.matched` | Required `entity_glob`, optional `to_state`, exclusive `above`/`below` numeric thresholds, and `for_seconds` (max 86,400). A positive hold starts on a newly observed match, survives updates that still match, and is cancelled if the state stops matching or the socket disconnects. With no state or threshold filter, the new state itself must stay unchanged. Holds do not backfill at bootstrap or reconnect. |
 | `automation.failed` | Optional `entity_glob`; matches error or critical `system_log_event` entries attributable to an `automation.*` or `script.*` entity. Set `system_log: {fire_event: true}` in Home Assistant; failures without an identifiable entity are omitted. |
 | `repairs.issue_created` | Optional `severity_min`: `warning`, `error`, or `critical`. Uses `repairs_issue_registry_updated` create events and looks up severity with `repairs/list_issues` when needed. Issues whose severity is unavailable only reach subscriptions without the minimum filter. |
 

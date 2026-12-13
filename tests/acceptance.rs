@@ -445,6 +445,37 @@ async fn ha_ws_hold_timer_sep3415_test() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn glob_only_hold_restarts_when_the_state_changes() {
+    let mock = Fixture::start().await;
+    let plugin = mock.plugin(None, None);
+    let args = json!({"entity_glob":"binary_sensor.*","for_seconds":1});
+    let initial = plugin
+        .poll_events("state.matched", &args, None, None, 5)
+        .await
+        .unwrap();
+    mock.state("idle", "first");
+    sleep(Duration::from_millis(250)).await;
+    mock.state("first", "second");
+    let page = timeout(Duration::from_secs(3), async {
+        loop {
+            let page = plugin
+                .poll_events("state.matched", &args, initial.cursor.as_deref(), None, 5)
+                .await
+                .unwrap();
+            if !page.events.is_empty() {
+                break page;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].data["from_state"], "first");
+    assert_eq!(page.events[0].data["to_state"], "second");
+}
+
+#[tokio::test]
 async fn event_reconnect_cancels_holds_and_replays_filtered_events() {
     let mock = Fixture::start().await;
     let plugin = mock.plugin(None, None);
